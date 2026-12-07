@@ -227,57 +227,53 @@ def download_update(info, progress=None):
     raise RuntimeError("；".join(errors[-2:]))
 
 
-def apply_update(new_exe):
-    """写批处理：等本进程退出 → 用新版覆盖当前 EXE → 自动重新启动。
-    批处理会校验复制结果，失败时把旧 EXE 恢复回来，避免出现「找不到文件」。"""
-    target = _app_exe_path()
-    os.makedirs(UPDATE_DIR, exist_ok=True)
-    bat = os.path.join(UPDATE_DIR, "apply_update.bat")
-    err_log = os.path.join(UPDATE_DIR, "apply_error.log")
-    lines = [
-        "@echo off",
-        "setlocal",
-        'set "TARGET=%s"' % target,
-        'set "NEW=%s"' % new_exe,
-        'set "OLD=%s.old"' % target,
-        'set "LOG=%s"' % err_log,
-        "timeout /t 2 /nobreak >nul",
-        "taskkill /f /pid %d >nul 2>&1" % os.getpid(),
-        'if not exist "%NEW%" goto fail_new',
-        "set /a tries=0",
-        ":waitloop",
-        "set /a tries+=1 >nul",
-        'if exist "%OLD%" del /f /q "%OLD%" >nul 2>&1',
-        'move /y "%TARGET%" "%OLD%" >nul 2>&1',
-        'if not exist "%TARGET%" goto docopy',
-        "if %tries% GEQ 60 goto fail_busy",
-        "timeout /t 1 /nobreak >nul",
-        "goto waitloop",
-        ":docopy",
-        'copy /y "%NEW%" "%TARGET%" >nul 2>&1',
-        'if not exist "%TARGET%" goto fail_copy',
-        'start "" "%TARGET%"',
-        "timeout /t 3 /nobreak >nul",
-        'del /f /q "%OLD%" >nul 2>&1',
-        'del /f /q "%NEW%" >nul 2>&1',
-        'del "%~f0"',
-        "exit /b 0",
-        ":fail_copy",
-        'if exist "%OLD%" move /y "%OLD%" "%TARGET%" >nul 2>&1',
-        'echo [%date% %time%] copy failed, old exe restored >> "%LOG%"',
-        "exit /b 1",
-        ":fail_busy",
-        'if exist "%OLD%" move /y "%OLD%" "%TARGET%" >nul 2>&1',
-        'echo [%date% %time%] target still busy after 60s >> "%LOG%"',
-        "exit /b 2",
-        ":fail_new",
-        'echo [%date% %time%] new file missing: %NEW% >> "%LOG%"',
-        "exit /b 3",
-    ]
-    with open(bat, "w", encoding="gbk", errors="replace") as f:
-        f.write("\r\n".join(lines) + "\r\n")
-    _update_log("apply via %s (target=%s)" % (bat, target))
-    subprocess.Popen(["cmd.exe", "/c", bat], creationflags=0x08000000, close_fds=True)
+UPDATE_DONE_MARK = os.path.join(tempfile.gettempdir(), "nfpc_update_done.json")
+
+
+def dir_writable(folder):
+    """检测目录是否可写；Program Files 等目录需要管理员权限。"""
+    probe = os.path.join(folder, ".nfpc_write_%d" % os.getpid())
+    try:
+        with open(probe, "wb") as f:
+            f.write(b"0")
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
+
+
+def replace_self_and_restart(target):
+    """由新版自身完成覆盖：等旧进程退出 → 复制自身到目标 → 写完成标记 → 启动目标。
+    不使用 cmd 批处理，避免中文路径编码与「脚本未被执行」问题。"""
+    me = _app_exe_path()
+    target = os.path.abspath(target)
+    if os.path.normcase(me) == os.path.normcase(target):
+        return
+    try:
+        size = os.path.getsize(me)
+    except OSError:
+        size = 0
+    replaced = False
+    for _ in range(120):
+        try:
+            shutil.copy2(me, target)
+            if size and os.path.getsize(target) == size:
+                replaced = True
+                break
+        except OSError:
+            pass
+        time.sleep(0.5)
+    if replaced:
+        try:
+            with open(UPDATE_DONE_MARK, "w", encoding="utf-8") as f:
+                json.dump({"version": VERSION, "time": time.time()}, f)
+        except OSError:
+            pass
+        _update_log("apply done -> %s" % target)
+    else:
+        _update_log("apply failed: target still locked")
+    # 成功则启动新程序；失败则启动原程序，保证用户仍有可用程序
+    subprocess.Popen([target if replaced else me])
 
 # 醒目配色（红/蓝/黄体系；换肤时由 apply_skin 全局替换）
 C_BG = "#F4F6FB"        # 窗口底色
@@ -1708,6 +1704,7 @@ class App(tk.Tk):
         self.after(0, self._show_when_ready)
         # 启动静默检查更新（打包版才执行；延迟 3 秒让主界面先出首帧）
         self.after(3000, self._auto_check_update)
+        self.after(800, self._show_updated_notice)
 
     def _show_when_ready(self):
         self.update_idletasks()
@@ -2654,13 +2651,49 @@ class App(tk.Tk):
                 "新版本 v%s 已下载完成（%.1f MB）。\n\n"
                 "是否立即退出并安装？安装完成后会自动重新打开。"
                 % (remote, size / 1048576.0)):
-            try:
-                apply_update(new_exe)
-            except Exception as exc:
-                _update_log("apply failed %s" % exc)
-                messagebox.showerror("更新失败", "无法启动更新程序：\n%s" % exc)
+            self._apply_update(new_exe)
+
+    def _apply_update(self, new_exe):
+        """用新版自身作为更新器；目录不可写时先询问管理员权限。"""
+        target = _app_exe_path()
+        folder = os.path.dirname(target)
+        if not dir_writable(folder):
+            if not messagebox.askyesno(
+                    "需要管理员权限",
+                    "程序所在目录没有写入权限：\n%s\n\n是否以管理员身份完成更新？" % folder):
+                messagebox.showinfo("已取消", "更新已取消，下次启动会重新提示。")
+                return
+            rc = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", new_exe, '--apply-update "%s"' % target, None, 1)
+            if rc <= 32:
+                messagebox.showerror(
+                    "更新失败",
+                    "申请管理员权限失败。\n请右键程序选择「以管理员身份运行」后重试，"
+                    "或把程序放到有写权限的目录。")
                 return
             self._quit()
+            return
+        try:
+            subprocess.Popen([new_exe, "--apply-update", target], close_fds=True)
+        except Exception as exc:
+            _update_log("apply failed %s" % exc)
+            messagebox.showerror("更新失败", "无法启动更新程序：\n%s" % exc)
+            return
+        self._quit()
+
+    def _show_updated_notice(self):
+        """新版首次启动时提示一次「更新完成」（标记由替换进程写入）。"""
+        try:
+            if not os.path.isfile(UPDATE_DONE_MARK):
+                return
+            with open(UPDATE_DONE_MARK, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            os.remove(UPDATE_DONE_MARK)
+        except Exception:
+            return
+        if _ver_key(data.get("version") or "") != _ver_key(VERSION):
+            return
+        messagebox.showinfo("更新完成", "已更新到 v%s，本次启动即生效。" % VERSION)
 
     def refresh_all(self):
         """刷新全部数据（静态+动态+网卡）"""
@@ -3395,6 +3428,13 @@ def run_smoke():
 
 
 def main():
+    argv = sys.argv[1:]
+    if "--apply-update" in argv:
+        i = argv.index("--apply-update")
+        target = argv[i + 1] if len(argv) > i + 1 else ""
+        if target:
+            replace_self_and_restart(target)
+            return
     if "--smoke" in sys.argv:
         # GBK 控制台下中文输出防 UnicodeEncodeError
         try:
