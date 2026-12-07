@@ -33,11 +33,12 @@ python .temp\build_nuitka.py 2.0.2
 ```powershell
 $env:GH_TOKEN="<GitHub Token，需 repo 权限>"
 python .temp\publish_github.py repo
-python .temp\publish_github.py push 2.0.3
-python .temp\publish_github.py release 2.0.3
+python .temp\publish_github.py push 2.0.4
+python .temp\publish_github.py release 2.0.4
 ```
 
 ## 版本
 
 - v2.0.2：资源路径修复 + GitHub 自动更新接入
 - v2.0.3：自动更新链路实测版本
+- v2.0.4：自替换 + 更新完成弹窗 + 权限询问 + 多开互斥，自动更新正式版
