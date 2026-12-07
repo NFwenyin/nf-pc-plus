@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# 打包中间产物与本地构建
+nuitka_build_*/
+build_cx/
+pyox_app/
+dist/
+*.build/
+*.dist/
+*.onefile-build/
+
+# 本地可执行文件与发布包（走 GitHub Releases，不进仓库）
+*.exe
+*.7z
+*.zip
+
+# 令牌与本机配置
+.token
+.gh_token.txt
+.env
+
+# 临时文件
+.temp/
