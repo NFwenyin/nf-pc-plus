@@ -16,7 +16,8 @@ NF PC++ v2.0.3
 内容超出视口由滚动条兜底，任何窗口尺寸下功能与内容均完整可达。代码全部原创。
 
 v2.0.3（自动更新实测）：版本号递进至 2.0.3，用于验证 v2.0.2 启动后自动检测 → 后台下载 →
-  覆盖原 EXE → 自动重启的完整链路；更新检查在独立线程执行，不阻塞主界面
+  覆盖原 EXE → 自动重启的完整链路；更新检查在独立线程执行，不阻塞主界面；
+  更新通道改为 api.github.com 优先 + releases/latest 直链兜底，规避 github.com 域名污染
 v2.0.2（资源修复 + 自动更新）：_res_path 增加 Nuitka onefile 解压目录（sys.prefix\resources）与
   便携目录（exe\resources）两条候选路径，修复二维码与窗口图标在 Nuitka 版找不到的问题；
   接入 GitHub Releases 自动更新：启动静默检查 → 后台下载 → 询问后覆盖重启，顶栏可手动检查
@@ -99,61 +100,103 @@ def _update_log(msg):
         pass
 
 
-def latest_remote_version():
-    """读取 GitHub 最新正式 Release 版本：网页 302 优先，失败回退官方 API"""
+def fetch_latest_release():
+    """读取 GitHub 最新正式 Release，返回 {"version": str|None, "asset_id": int|None}。
+    优先 api.github.com：部分网络下 github.com 域名会被污染或间歇超时，API 通常可用；
+    API 失败再回退 releases/latest 网页 302 取版本号。"""
+    api = ("https://api.github.com/repos/%s/%s/releases/latest"
+           % (GITHUB_OWNER, GITHUB_REPO))
+    try:
+        req = urllib.request.Request(api, headers={
+            "User-Agent": UPDATE_UA, "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        ver = (data.get("tag_name") or "").lstrip("vV") or None
+        asset_id = None
+        for a in (data.get("assets") or []):
+            if a.get("name") == UPDATE_ASSET:
+                asset_id = a.get("id")
+                break
+        _update_log("api check version=%s asset_id=%s" % (ver, asset_id))
+        if ver:
+            return {"version": ver, "asset_id": asset_id}
+    except Exception as exc:
+        _update_log("api check failed %s" % exc)
+
     url = ("https://github.com/%s/%s/releases/latest?cb=%d"
            % (GITHUB_OWNER, GITHUB_REPO, int(time.time())))
     try:
         req = urllib.request.Request(url, headers={"User-Agent": UPDATE_UA,
                                                    "Cache-Control": "no-cache"})
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             final = resp.geturl()
         m = re.search(r"/releases/tag/v?([0-9][0-9A-Za-z._-]*)", final)
         if m:
-            return m.group(1)
-    except Exception:
-        pass
-    api = ("https://api.github.com/repos/%s/%s/releases/latest"
-           % (GITHUB_OWNER, GITHUB_REPO))
-    req = urllib.request.Request(api, headers={"User-Agent": UPDATE_UA,
-                                               "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req, timeout=12) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    return (data.get("tag_name") or "").lstrip("vV") or None
+            _update_log("web check version=%s" % m.group(1))
+            return {"version": m.group(1), "asset_id": None}
+    except Exception as exc:
+        _update_log("web check failed %s" % exc)
+    return {"version": None, "asset_id": None}
 
 
-def download_update(remote, progress=None):
-    """下载最新版 EXE 到本机更新目录，返回 (文件路径, 字节数)；失败抛异常"""
+def download_update(info, progress=None):
+    """下载最新版 EXE，返回 (文件路径, 字节数)。
+    通道 1：GitHub API 资产接口（api.github.com → release-assets 域名），不走 github.com；
+    通道 2：releases/latest 固定别名直链兜底。每个通道重试 2 次。"""
+    remote = info.get("version") or "unknown"
     os.makedirs(UPDATE_DIR, exist_ok=True)
     target = os.path.join(UPDATE_DIR, "NF-PC-Plus-%s.exe" % remote)
     part = target + ".part"
-    url = ("https://github.com/%s/%s/releases/latest/download/%s?cb=%d"
-           % (GITHUB_OWNER, GITHUB_REPO, UPDATE_ASSET, int(time.time())))
-    _update_log("download start -> %s" % url)
-    req = urllib.request.Request(url, headers={"User-Agent": UPDATE_UA})
-    done = 0
-    with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as f:
-        total = int(resp.headers.get("Content-Length") or 0)
-        last = 0.0
-        while True:
-            chunk = resp.read(256 * 1024)
-            if not chunk:
-                break
-            f.write(chunk)
-            done += len(chunk)
-            if progress and time.time() - last > 0.3:
-                last = time.time()
-                progress(done, total)
-    if done < 1024 * 1024:
-        raise RuntimeError("下载文件过小（%d 字节），可能不是程序包" % done)
-    with open(part, "rb") as f:
-        if f.read(2) != b"MZ":
-            raise RuntimeError("下载文件不是 Windows 可执行文件")
-    if os.path.exists(target):
-        os.remove(target)
-    os.replace(part, target)
-    _update_log("download done %d bytes -> %s" % (done, target))
-    return target, done
+    channels = []
+    if info.get("asset_id"):
+        channels.append(("api-asset",
+                         "https://api.github.com/repos/%s/%s/releases/assets/%s"
+                         % (GITHUB_OWNER, GITHUB_REPO, info["asset_id"]),
+                         "application/octet-stream"))
+    channels.append(("web",
+                     "https://github.com/%s/%s/releases/latest/download/%s?cb=%d"
+                     % (GITHUB_OWNER, GITHUB_REPO, UPDATE_ASSET, int(time.time())),
+                     "*/*"))
+    errors = []
+    for name, url, accept in channels:
+        for attempt in (1, 2):
+            done = 0
+            try:
+                _update_log("download %s#%d -> %s" % (name, attempt, url))
+                req = urllib.request.Request(url, headers={"User-Agent": UPDATE_UA,
+                                                           "Accept": accept})
+                with urllib.request.urlopen(req, timeout=30) as resp, open(part, "wb") as f:
+                    total = int(resp.headers.get("Content-Length") or 0)
+                    last = 0.0
+                    while True:
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        done += len(chunk)
+                        if progress and time.time() - last > 0.3:
+                            last = time.time()
+                            progress(done, total)
+                if done < 1024 * 1024:
+                    raise RuntimeError("下载文件过小（%d 字节），可能不是程序包" % done)
+                with open(part, "rb") as f:
+                    if f.read(2) != b"MZ":
+                        raise RuntimeError("下载文件不是 Windows 可执行文件")
+                if os.path.exists(target):
+                    os.remove(target)
+                os.replace(part, target)
+                _update_log("download done via %s %d bytes" % (name, done))
+                return target, done
+            except Exception as exc:
+                errors.append("%s#%d: %s" % (name, attempt, exc))
+                _update_log("download fail %s" % errors[-1])
+                try:
+                    if os.path.exists(part):
+                        os.remove(part)
+                except Exception:
+                    pass
+                time.sleep(2)
+    raise RuntimeError("；".join(errors[-2:]))
 
 
 def apply_update(new_exe):
@@ -2499,8 +2542,10 @@ class App(tk.Tk):
     def _check_update_worker(self, silent):
         _update_log("check start current=%s" % VERSION)
         try:
-            remote = latest_remote_version()
+            info = fetch_latest_release()
+            remote = info.get("version")
         except Exception as exc:
+            info, remote = {"version": None, "asset_id": None}, None
             _update_log("check failed %s" % exc)
             if not silent:
                 self._post_ui(lambda e=str(exc): messagebox.showwarning(
@@ -2520,9 +2565,9 @@ class App(tk.Tk):
                     "检查更新", "当前已是最新版本 v%s。" % VERSION))
             return
         self._post_ui(lambda: self._set_status("发现新版本 v%s，正在后台下载 …" % remote))
-        self._download_worker(remote, silent)
+        self._download_worker(remote, info, silent)
 
-    def _download_worker(self, remote, silent):
+    def _download_worker(self, remote, info, silent):
         _update_log("update available %s" % remote)
 
         def progress(done, total):
@@ -2532,7 +2577,7 @@ class App(tk.Tk):
                 % (remote, pct, done / 1048576.0, total / 1048576.0)))
 
         try:
-            new_exe, size = download_update(remote, progress)
+            new_exe, size = download_update(info, progress)
         except Exception as exc:
             _update_log("download failed %s" % exc)
             self._post_ui(lambda: self._set_status("更新下载失败"))
