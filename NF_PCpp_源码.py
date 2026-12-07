@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-NF PC++ v2.0.2
+NF PC++ v2.0.3
 
 四个页面：
   系统实时信息与曲线 —— OS概要 / CPU（每核占用·温度·风扇）/ 内存 / 磁盘分区 /
@@ -15,6 +15,8 @@ NF PC++ v2.0.2
 窗口默认固定 1154×928 居中（屏幕不足自动钳制）；全部控件使用系统默认字体与默认间距，无任何随窗口缩放代码；
 内容超出视口由滚动条兜底，任何窗口尺寸下功能与内容均完整可达。代码全部原创。
 
+v2.0.3（自动更新实测）：版本号递进至 2.0.3，用于验证 v2.0.2 启动后自动检测 → 后台下载 →
+  覆盖原 EXE → 自动重启的完整链路；更新检查在独立线程执行，不阻塞主界面
 v2.0.2（资源修复 + 自动更新）：_res_path 增加 Nuitka onefile 解压目录（sys.prefix\resources）与
   便携目录（exe\resources）两条候选路径，修复二维码与窗口图标在 Nuitka 版找不到的问题；
   接入 GitHub Releases 自动更新：启动静默检查 → 后台下载 → 询问后覆盖重启，顶栏可手动检查
@@ -45,7 +47,7 @@ from tkinter import ttk, colorchooser, messagebox
 
 import psutil
 
-VERSION = "2.0.2"
+VERSION = "2.0.3"
 APP_TITLE = "NF PC++ v%s" % VERSION
 
 # ---------------- GitHub 自动更新配置 ----------------
