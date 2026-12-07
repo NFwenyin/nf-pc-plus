@@ -73,6 +73,20 @@ def _is_packaged():
     return "__compiled__" in globals() or getattr(sys, "frozen", False)
 
 
+def _app_exe_path():
+    """当前程序真实 EXE 路径。
+    Nuitka onefile 下 sys.executable 指向临时解压的 python.exe，不能用于覆盖；
+    优先取 __compiled__.process_exe，其次 sys.argv[0]（均为原始 EXE 路径）。"""
+    comp = globals().get("__compiled__")
+    exe = getattr(comp, "process_exe", "") if comp is not None else ""
+    if exe and os.path.isfile(exe):
+        return exe
+    argv0 = os.path.abspath(sys.argv[0] or "")
+    if argv0.lower().endswith(".exe") and os.path.isfile(argv0):
+        return argv0
+    return sys.executable
+
+
 def _update_log(msg):
     """更新诊断日志：只有设置 NFPC_UPDATE_LOG 环境变量时才落盘（发布实测取证用）"""
     path = os.environ.get("NFPC_UPDATE_LOG")
@@ -144,7 +158,7 @@ def download_update(remote, progress=None):
 
 def apply_update(new_exe):
     """写批处理：等本进程退出 → 用新版覆盖当前 EXE → 自动重新启动"""
-    target = sys.executable
+    target = _app_exe_path()
     os.makedirs(UPDATE_DIR, exist_ok=True)
     bat = os.path.join(UPDATE_DIR, "apply_update.bat")
     lines = [
@@ -160,6 +174,7 @@ def apply_update(new_exe):
         ":copy",
         'copy /y "%s" "%s" >nul' % (new_exe, target),
         'start "" "%s"' % target,
+        "timeout /t 5 /nobreak >nul",
         'del "%s.old" >nul 2>&1' % target,
         'del "%~f0"',
     ]
