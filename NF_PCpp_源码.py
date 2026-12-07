@@ -59,6 +59,27 @@ UPDATE_ASSET = "NF-PC-Plus-Portable.exe"
 UPDATE_UA = "NF-PC-Plus-Updater"
 UPDATE_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(),
                           "NFPCPlusUpdater")
+_update_lock_handle = None
+
+
+def acquire_update_lock():
+    """多开保护：同一时刻只允许一个实例检查/下载更新。
+    否则两个进程同时下载、同时改同一个 EXE，会把文件移走/覆盖造成「找不到文件」。"""
+    global _update_lock_handle
+    if _update_lock_handle:
+        return True  # 本进程已持有，允许手动再次检查
+    try:
+        k32 = ctypes.windll.kernel32
+        handle = k32.CreateMutexW(None, False, "Local\\NFPCPlusUpdateMutex")
+        if not handle:
+            return True
+        if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(handle)
+            return False
+        _update_lock_handle = handle
+        return True
+    except Exception:
+        return True  # 互斥量不可用时退回正常流程，不阻断更新
 
 
 def _ver_key(text):
@@ -146,7 +167,7 @@ def download_update(info, progress=None):
     remote = info.get("version") or "unknown"
     os.makedirs(UPDATE_DIR, exist_ok=True)
     target = os.path.join(UPDATE_DIR, "NF-PC-Plus-%s.exe" % remote)
-    part = target + ".part"
+    part = "%s.%d.part" % (target, os.getpid())
     channels = []
     if info.get("asset_id"):
         channels.append(("api-asset",
@@ -182,9 +203,16 @@ def download_update(info, progress=None):
                 with open(part, "rb") as f:
                     if f.read(2) != b"MZ":
                         raise RuntimeError("下载文件不是 Windows 可执行文件")
-                if os.path.exists(target):
-                    os.remove(target)
-                os.replace(part, target)
+                for _ in range(5):
+                    try:
+                        if os.path.exists(target):
+                            os.remove(target)
+                        os.replace(part, target)
+                        break
+                    except Exception:
+                        time.sleep(1)
+                else:
+                    raise RuntimeError("更新包无法写入目标文件（可能被占用）")
                 _update_log("download done via %s %d bytes" % (name, done))
                 return target, done
             except Exception as exc:
@@ -200,26 +228,51 @@ def download_update(info, progress=None):
 
 
 def apply_update(new_exe):
-    """写批处理：等本进程退出 → 用新版覆盖当前 EXE → 自动重新启动"""
+    """写批处理：等本进程退出 → 用新版覆盖当前 EXE → 自动重新启动。
+    批处理会校验复制结果，失败时把旧 EXE 恢复回来，避免出现「找不到文件」。"""
     target = _app_exe_path()
     os.makedirs(UPDATE_DIR, exist_ok=True)
     bat = os.path.join(UPDATE_DIR, "apply_update.bat")
+    err_log = os.path.join(UPDATE_DIR, "apply_error.log")
     lines = [
         "@echo off",
+        "setlocal",
+        'set "TARGET=%s"' % target,
+        'set "NEW=%s"' % new_exe,
+        'set "OLD=%s.old"' % target,
+        'set "LOG=%s"' % err_log,
         "timeout /t 2 /nobreak >nul",
         "taskkill /f /pid %d >nul 2>&1" % os.getpid(),
-        'del "%s.old" >nul 2>&1' % target,
-        "for /l %%i in (1,1,40) do (",
-        '  move /y "%s" "%s.old" >nul 2>&1' % (target, target),
-        '  if not exist "%s" goto copy' % target,
-        "  timeout /t 1 /nobreak >nul",
-        ")",
-        ":copy",
-        'copy /y "%s" "%s" >nul' % (new_exe, target),
-        'start "" "%s"' % target,
-        "timeout /t 5 /nobreak >nul",
-        'del "%s.old" >nul 2>&1' % target,
+        'if not exist "%NEW%" goto fail_new',
+        "set /a tries=0",
+        ":waitloop",
+        "set /a tries+=1 >nul",
+        'if exist "%OLD%" del /f /q "%OLD%" >nul 2>&1',
+        'move /y "%TARGET%" "%OLD%" >nul 2>&1',
+        'if not exist "%TARGET%" goto docopy',
+        "if %tries% GEQ 60 goto fail_busy",
+        "timeout /t 1 /nobreak >nul",
+        "goto waitloop",
+        ":docopy",
+        'copy /y "%NEW%" "%TARGET%" >nul 2>&1',
+        'if not exist "%TARGET%" goto fail_copy',
+        'start "" "%TARGET%"',
+        "timeout /t 3 /nobreak >nul",
+        'del /f /q "%OLD%" >nul 2>&1',
+        'del /f /q "%NEW%" >nul 2>&1',
         'del "%~f0"',
+        "exit /b 0",
+        ":fail_copy",
+        'if exist "%OLD%" move /y "%OLD%" "%TARGET%" >nul 2>&1',
+        'echo [%date% %time%] copy failed, old exe restored >> "%LOG%"',
+        "exit /b 1",
+        ":fail_busy",
+        'if exist "%OLD%" move /y "%OLD%" "%TARGET%" >nul 2>&1',
+        'echo [%date% %time%] target still busy after 60s >> "%LOG%"',
+        "exit /b 2",
+        ":fail_new",
+        'echo [%date% %time%] new file missing: %NEW% >> "%LOG%"',
+        "exit /b 3",
     ]
     with open(bat, "w", encoding="gbk", errors="replace") as f:
         f.write("\r\n".join(lines) + "\r\n")
@@ -2532,10 +2585,16 @@ class App(tk.Tk):
         if not _is_packaged():
             _update_log("skip: dev mode")
             return
+        if not acquire_update_lock():
+            _update_log("skip: another instance is updating")
+            return
         threading.Thread(target=self._check_update_worker, args=(True,), daemon=True).start()
 
     def check_update(self):
         """顶栏「检查更新」：手动检查并给出反馈"""
+        if not acquire_update_lock():
+            self._set_status("另一个实例正在检查或安装更新")
+            return
         self._set_status("正在检查更新 …")
         threading.Thread(target=self._check_update_worker, args=(False,), daemon=True).start()
 
